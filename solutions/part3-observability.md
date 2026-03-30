@@ -2,47 +2,41 @@
 
 ## 脏数据分析
 
-<!-- 分析 chaos-data-samples.json 中的数据问题 -->
+`debug-payloads/chaos-data-samples.json` 中典型问题包括：年龄为字符串（如 `"25+"`）、`null`、不可解析文本（`"thirty"`）、越界数值；`tags` 为逗号分隔字符串；`engagementScore` 为字符串或非 0–1 数值；`email` 不符合格式；必填字段缺失（`gender` / `age` 等）。
 
-### 发现的问题类型
+## 解决方案概要
 
-| 记录 ID | 问题字段 | 期望类型 | 实际值 | 问题描述 |
-|---------|----------|----------|--------|----------|
-| record-002 | age | number | "25+" | 字符串而非数字 |
-| ... | ... | ... | ... | ... |
+### 1. Runtime Validation（Zod）
 
-## 我的解决方案
+- **Chaos 批处理**：`packages/shared-types/src/schemas/chaos.ts` 中 `chaosRecordSchema` + `superRefine` 校验邮箱、年龄、性别、国家、分数、`tags`。
+- **Worker 第三方响应**：`packages/shared-types/src/schemas/third-party.ts` 中 `validateThirdPartyApiResponse()`，确保在映射为 `Demographics` 前至少存在可用的年龄 / 国家 / 性别 / 分数等信号。
 
-### 1. Runtime Validation 实现
+### 2. 错误处理
 
-<!-- 描述你的校验方案，推荐使用 Zod -->
+- Chaos：`process-chaos.ts` 对失败记录汇总写入 `failed-records/batch-<timestamp>.json`（含 `reason` 与原始 `payload`）。
+- Worker：校验失败或处理异常时写入 `failed-records/worker-dlq-<jobId>-<timestamp>.json`，并将任务置为 `FAILED`（不抛崩溃）。
 
-```typescript
-// 请粘贴你的 Schema 定义
-```
+### 3. 结构化日志
 
-### 2. 错误处理策略
+- Worker 使用 `logStructured()`，每行 JSON，包含 `event`、`traceId`、`jobId` 等；`ValidationFailed` 含 `field` 与 `rawValue`。
+- LegacyApp 创建任务时生成 `traceId`（UUID），写入 `AnalysisRequestedEvent` 并在创建日志中输出。
 
-<!-- 描述无效数据如何处理 -->
+### 4. Trace ID
 
-### 3. 日志改进
-
-<!-- 展示你改进后的日志格式 -->
-
-```typescript
-// Before
-console.log('Error happened');
-
-// After
-// 请展示你的结构化日志方案
-```
-
-### 4. Trace ID 透传
-
-<!-- 如果实现了 Trace ID，请描述方案 -->
+- `apps/legacy-app/src/analysis/analysis.service.ts`：`createAnalysis` 中 `traceId: uuidv4()`，随事件进入 Worker。
 
 ## 验收结果
 
 ```bash
-# 请粘贴 pnpm run process:chaos 的输出
+pnpm run process:chaos
 ```
+
+示例输出：
+
+```
+✅ Processed: 5 records
+⚠️ Skipped (validation failed): 7 records
+📁 Failed records saved to: failed-records/batch-<timestamp>.json
+```
+
+（具体数字以 `chaos-data-samples.json` 为准。）

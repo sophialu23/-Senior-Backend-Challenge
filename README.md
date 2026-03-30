@@ -47,6 +47,12 @@
 pnpm install
 ```
 
+**可选（第四部分 Audience / Playwright）：** 首次运行前安装浏览器二进制（约数百 MB）：
+
+```bash
+pnpm run setup:challenge
+```
+
 ### 启动本地开发环境
 
 ```bash
@@ -317,21 +323,23 @@ senior-backend-challenge/
 │   │       └── shared/          # 共享服务
 │   └── worker-service/          # 消息处理 Worker (模拟 collaboration-api)
 │       └── src/
-│           ├── processors/      # 消息处理器 (⚠️ 有问题的代码)
-│           └── middleware/      # 中间件 (待实现)
+│           ├── processors/      # 消息处理器
+│           └── middleware/      # capture.middleware (CAPTURE_MODE)
 ├── packages/
-│   └── shared-types/            # 共享类型定义
+│   └── shared-types/            # 共享类型与 Zod 校验
 ├── scripts/
-│   ├── replay-event.ts          # 待实现: Replay 调试脚本
-│   └── process-chaos.ts         # 处理脏数据的脚本
+│   ├── replay-event.ts          # Replay 调试脚本
+│   ├── process-chaos.ts         # 脏数据批处理 (Part 3)
+│   └── setup-challenge.sh       # 可选: Playwright 安装
 ├── debug-payloads/              # Payload 捕获目录
 │   └── chaos-data-samples.json  # 脏数据样本
 ├── failed-records/              # 失败记录目录
 ├── solutions/                   # 你的解决方案文档
-│   ├── ai-chat-log.md           # ⚠️ 必需：你与 AI 工具的完整对话记录
+│   ├── ai-chat-log.md           # ⚠️ 使用 AI 时提交完整对话记录
 │   ├── part1-replay-tool.md
 │   ├── part2-analysis.md
-│   └── part3-observability.md
+│   ├── part3-observability.md
+│   └── part4-tradeoffs.md       # 第五部分：系统设计与权衡
 ├── docker-compose.yml           # MongoDB 配置
 └── package.json                 # Monorepo 根配置
 ```

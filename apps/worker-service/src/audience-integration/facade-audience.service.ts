@@ -12,6 +12,28 @@
 import { chromium, Browser, BrowserContext } from 'playwright';
 import { MockAuthPool } from './mock-auth-pool';
 
+type AudiencePayload = {
+    gender?: Array<{ label: string; value: number }>;
+    age?: Array<{ label: string; value: number }>;
+    geography?: {
+        countries?: Array<{ name: string; code: string; percentage: number }>;
+    };
+};
+
+type NewAudienceResponse = {
+    status?: string;
+    data?: {
+        audience?: AudiencePayload;
+    };
+};
+
+type LegacyAudienceResponse = {
+    status?: string;
+    audience_data?: {
+        demographics?: AudiencePayload;
+    };
+};
+
 export class FacadeAudienceService {
     private authPool: MockAuthPool;
     private sharedBrowser: Browser | null = null;
@@ -31,8 +53,11 @@ export class FacadeAudienceService {
         mediaType: 'instagram' | 'tiktok',
         mediaId: string,
         context?: BrowserContext,
-    ): Promise<any> {
+    ): Promise<AudiencePayload | null> {
         const url = `http://localhost:3001/api/v1/audience?media_type=${mediaType}&media_id=${mediaId}`;
+
+        let browser: Browser | null = null;
+        let shouldCloseBrowser = false;
 
         try {
             // 获取认证
@@ -41,9 +66,6 @@ export class FacadeAudienceService {
 
             console.log(`[FacadeService] Fetching audience for ${mediaType}:${mediaId}`);
             console.log(`[FacadeService] Using auth: ${auth.username}`);
-
-            let browser: Browser | null = null;
-            let shouldCloseBrowser = false;
 
             // 如果没有提供 context，创建新的
             if (!context) {
@@ -78,16 +100,13 @@ export class FacadeAudienceService {
              * 如果 API 返回的是老格式（audience_data），这里就会返回 undefined
              * 因为代码只检查了新格式（data.audience）
              */
-            const extracted = audienceData.data?.audience;
+            const extracted = this.extractAudiencePayload(audienceData);
 
             if (!extracted) {
                 // 这是候选人会看到的日志
                 console.error('[FacadeService] ⚠️ Audience data is NULL - why??');
                 console.error('[FacadeService] Available keys:', Object.keys(audienceData));
-            }
-
-            if (shouldCloseBrowser && browser) {
-                await browser.close();
+                console.error('[FacadeService] Checked paths: data.audience, audience_data.demographics');
             }
 
             return extracted;
@@ -95,6 +114,10 @@ export class FacadeAudienceService {
         } catch (error) {
             console.error('[FacadeService] Failed to fetch audience:', (error as Error).message);
             throw error;
+        } finally {
+            if (shouldCloseBrowser && browser) {
+                await browser.close();
+            }
         }
     }
 
@@ -123,5 +146,23 @@ export class FacadeAudienceService {
         if (this.sharedBrowser) {
             await this.sharedBrowser.close();
         }
+    }
+
+    private extractAudiencePayload(raw: unknown): AudiencePayload | null {
+        if (!raw || typeof raw !== 'object') {
+            return null;
+        }
+
+        const newFormat = raw as NewAudienceResponse;
+        if (newFormat.data?.audience) {
+            return newFormat.data.audience;
+        }
+
+        const legacyFormat = raw as LegacyAudienceResponse;
+        if (legacyFormat.audience_data?.demographics) {
+            return legacyFormat.audience_data.demographics;
+        }
+
+        return null;
     }
 }

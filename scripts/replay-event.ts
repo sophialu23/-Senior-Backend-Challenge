@@ -1,29 +1,80 @@
-/**
- * Replay Event Script
- *
- * 🎯 任务：实现这个脚本，使其能够从 debug-payloads/ 目录读取 JSON 文件，
- * 并直接调用 Worker 的处理逻辑（绕过消息队列）。
- *
- * 用法：pnpm run replay -- --file=debug-payloads/job-xxx.json
- *
- * TODO: 候选人需要实现以下功能：
- * 1. 解析命令行参数获取文件路径
- * 2. 读取 JSON 文件内容
- * 3. 初始化 AnalysisProcessor
- * 4. 调用 processor.process(event)
- * 5. 输出处理结果
- */
+import * as fs from 'fs';
+import * as path from 'path';
+import { AnalysisProcessor } from '../apps/worker-service/src/processors/analysis.processor';
+import type { AnalysisRequestedEvent } from '../packages/shared-types/src';
 
-console.log('🚧 This script is not implemented yet!');
-console.log('📝 Your task: Implement the replay functionality.');
-console.log('');
-console.log('Hint: You should be able to run:');
-console.log('  pnpm run replay -- --file=debug-payloads/job-xxx.json');
-console.log('');
-console.log('And it should:');
-console.log('  1. Read the JSON file');
-console.log('  2. Call AnalysisProcessor.process() directly');
-console.log('  3. Show the processing logs');
-console.log('  4. NOT require the queue poller to be running');
+function getArgValue(flag: string): string | null {
+    const arg = process.argv.find((item) => item.startsWith(`${flag}=`));
+    if (!arg) return null;
+    return arg.slice(flag.length + 1).trim();
+}
 
-process.exit(1);
+function printUsage(): void {
+    console.log('Usage: pnpm run replay -- --file=debug-payloads/job-xxx.json');
+}
+
+function assertValidEvent(payload: unknown): asserts payload is AnalysisRequestedEvent {
+    if (!payload || typeof payload !== 'object') {
+        throw new Error('Payload must be a JSON object.');
+    }
+
+    const event = payload as Partial<AnalysisRequestedEvent>;
+    const requiredFields: Array<keyof AnalysisRequestedEvent> = [
+        'eventType',
+        'jobId',
+        'userId',
+        'dataUrl',
+        'timestamp',
+    ];
+
+    for (const key of requiredFields) {
+        if (!event[key] || typeof event[key] !== 'string') {
+            throw new Error(`Invalid payload: missing or invalid "${key}".`);
+        }
+    }
+
+    if (event.eventType !== 'AnalysisRequested') {
+        throw new Error('Invalid payload: eventType must be "AnalysisRequested".');
+    }
+}
+
+async function main(): Promise<void> {
+    const fileArg = getArgValue('--file');
+
+    if (!fileArg) {
+        console.error('❌ Missing required argument: --file');
+        printUsage();
+        process.exit(1);
+    }
+
+    const absoluteFilePath = path.isAbsolute(fileArg)
+        ? fileArg
+        : path.resolve(process.cwd(), fileArg);
+
+    if (!fs.existsSync(absoluteFilePath)) {
+        console.error(`❌ File does not exist: ${absoluteFilePath}`);
+        process.exit(1);
+    }
+
+    console.log('='.repeat(60));
+    console.log('🔁 Replay Event Runner');
+    console.log('='.repeat(60));
+    console.log(`📄 Loading payload: ${absoluteFilePath}`);
+
+    const rawContent = fs.readFileSync(absoluteFilePath, 'utf-8');
+    const parsed = JSON.parse(rawContent) as unknown;
+    assertValidEvent(parsed);
+
+    const event = parsed as AnalysisRequestedEvent;
+    console.log(`📨 Replaying event: ${event.eventType} for jobId=${event.jobId}`);
+
+    const processor = new AnalysisProcessor();
+    await processor.process(event);
+
+    console.log('✅ Replay finished successfully');
+}
+
+main().catch((error) => {
+    console.error('❌ Replay failed:', error instanceof Error ? error.message : error);
+    process.exit(1);
+});

@@ -9,6 +9,7 @@
     ],
     "scripts": {
         "install:all": "pnpm install",
+        "setup:challenge": "bash scripts/setup-challenge.sh",
         "build": "pnpm -r build",
         "start:legacy": "pnpm --filter legacy-app start:dev",
         "start:worker": "pnpm --filter worker-service start:dev",
@@ -18,6 +19,9 @@
         "simulate:audience-bug": "tsx apps/worker-service/src/audience-integration/run-audience-test.ts",
         "test": "pnpm -r test",
         "lint": "pnpm -r lint"
+    },
+    "dependencies": {
+        "@senior-challenge/shared-types": "workspace:*"
     },
     "devDependencies": {
         "@types/node": "^20.10.0",

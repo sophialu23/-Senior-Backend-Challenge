@@ -1,77 +1,143 @@
 import mongoose from 'mongoose';
-import type { AnalysisRequestedEvent, AnalysisJob, Demographics, ThirdPartyApiResponse } from '@senior-challenge/shared-types';
+import {
+    type AnalysisRequestedEvent,
+    type Demographics,
+    type ThirdPartyApiResponse,
+    type ValidatedThirdPartyData,
+    validateThirdPartyApiResponse,
+} from '@senior-challenge/shared-types';
 import type { MessageProcessor } from './processor.interface';
+import { logStructured } from '../lib/structured-log';
+import { writeWorkerDeadLetter } from '../lib/dead-letter';
 
 const MONGODB_URI = process.env.MONGODB_URI ?? 'mongodb://localhost:27017/analysis_db';
 
 /**
- * Analysis Processor - processes analysis jobs from the queue.
- *
- * ⚠️ 警告：这段代码存在多个问题！
- * 1. 也在写入 demographics，与 LegacyApp 冲突
- * 2. 没有处理第三方 API 数据格式错误
- * 3. 日志非常糟糕，无法追踪问题
+ * Analysis Processor — 队列消费者的唯一写入方：状态与 demographics 均在此更新，配合 version 乐观锁避免脏写。
+ * 第三方数据经 Zod 校验；失败写入 dead-letter 并结构化日志。
  */
 export class AnalysisProcessor implements MessageProcessor {
     private connection: mongoose.Connection | null = null;
 
-    constructor() {
-        this.initializeDatabase();
-    }
-
-    private async initializeDatabase(): Promise<void> {
-        try {
-            await mongoose.connect(MONGODB_URI);
+    private async ensureConnected(): Promise<void> {
+        if (mongoose.connection.readyState === 1) {
             this.connection = mongoose.connection;
-            console.log('Connected to MongoDB'); // ⚠️ BUG: 应该用结构化日志
-        } catch (error) {
-            console.log('DB connection failed'); // ⚠️ BUG: 没有错误详情
+            return;
         }
+        await mongoose.connect(MONGODB_URI);
+        this.connection = mongoose.connection;
+        logStructured({ event: 'MongoConnected', traceId: 'worker-bootstrap' });
     }
 
-    /**
-     * Processes an analysis request.
-     *
-     * ⚠️ BUG: 这个方法也在写入 demographics，
-     * 但 LegacyApp 的 delayedUpdate 可能会覆盖这里的结果！
-     */
-    async process(event: AnalysisRequestedEvent): Promise<void> {
-        const { jobId, dataUrl } = event;
+    private async transitionToProcessing(jobId: string, traceId: string): Promise<number | null> {
+        const collection = this.connection?.collection('analysis_jobs');
+        if (!collection) {
+            return null;
+        }
 
-        console.log('Processing job: ' + jobId); // ⚠️ BUG: 没有结构化日志
+        const doc = await collection.findOne({ jobId });
+        if (!doc || doc.status !== 'PENDING') {
+            logStructured({
+                event: 'JobSkipped',
+                traceId,
+                jobId,
+                reason: `not PENDING (status=${doc?.status ?? 'missing'})`,
+            });
+            return null;
+        }
+
+        const expectedVersion = typeof doc.version === 'number' ? doc.version : 1;
+
+        const result = await collection.updateOne(
+            { jobId, status: 'PENDING', version: expectedVersion },
+            {
+                $set: { status: 'PROCESSING', updatedAt: new Date().toISOString() },
+                $inc: { version: 1 },
+            },
+        );
+
+        if (result.modifiedCount !== 1) {
+            logStructured({
+                event: 'OptimisticLockFailed',
+                traceId,
+                jobId,
+                stage: 'PENDING_TO_PROCESSING',
+            });
+            return null;
+        }
+
+        return expectedVersion + 1;
+    }
+
+    async process(event: AnalysisRequestedEvent): Promise<void> {
+        await this.ensureConnected();
+
+        const { jobId, dataUrl } = event;
+        const traceId = event.traceId ?? 'no-trace';
+
+        logStructured({ event: 'JobStarted', traceId, jobId, dataUrl });
+
+        const versionInProcessing = await this.transitionToProcessing(jobId, traceId);
+        if (versionInProcessing === null) {
+            return;
+        }
 
         try {
-            // 更新状态为 PROCESSING
-            await this.updateJobStatus(jobId, 'PROCESSING');
-
-            // 模拟调用第三方 API
             const apiResponse = await this.callThirdPartyApi(dataUrl);
+            const validated = validateThirdPartyApiResponse(apiResponse);
 
-            // ⚠️ BUG: 没有验证 API 响应格式！
-            // 如果 apiResponse.data 格式不对，这里会崩溃
-            const demographics = this.transformApiResponse(apiResponse);
+            if (!validated.success) {
+                const first = validated.error.issues[0];
+                const field =
+                    first && 'path' in first && first.path?.length
+                        ? String(first.path[0])
+                        : 'unknown';
+                logStructured({
+                    event: 'ValidationFailed',
+                    traceId,
+                    jobId,
+                    field,
+                    rawValue: apiResponse,
+                });
 
-            // ⚠️ BUG: 无条件写入，可能被 LegacyApp 的 delayedUpdate 覆盖
-            await this.updateJobWithResults(jobId, demographics);
+                await writeWorkerDeadLetter({
+                    jobId,
+                    traceId,
+                    reason: 'Third-party API response validation failed',
+                    payload: apiResponse,
+                    issues: validated.error.issues,
+                });
 
-            console.log('Job completed: ' + jobId); // ⚠️ BUG: 没有结构化日志
+                await this.failJob(jobId, versionInProcessing, traceId);
+                logStructured({ event: 'JobFailedValidation', traceId, jobId });
+                return;
+            }
+
+            const demographics = this.mapValidatedDataToDemographics(validated.data);
+            await this.completeJobWithResults(jobId, demographics, versionInProcessing, traceId);
+            logStructured({ event: 'JobCompleted', traceId, jobId });
         } catch (error) {
-            console.log('Error happened'); // ⚠️ BUG: 没有任何有用信息！
-            await this.updateJobStatus(jobId, 'FAILED');
+            const message = error instanceof Error ? error.message : String(error);
+            logStructured({
+                event: 'ProcessingError',
+                traceId,
+                jobId,
+                message,
+            });
+            await writeWorkerDeadLetter({
+                jobId,
+                traceId,
+                reason: message,
+                payload: { dataUrl },
+            }).catch(() => undefined);
+            await this.failJob(jobId, versionInProcessing, traceId);
         }
     }
 
-    /**
-     * Simulates calling a third-party API.
-     * Returns "dirty" data with various format issues.
-     */
     private async callThirdPartyApi(dataUrl: string): Promise<ThirdPartyApiResponse> {
-        // 模拟 API 延迟
         await new Promise((resolve) => setTimeout(resolve, 500 + Math.random() * 1000));
 
-        // 模拟各种脏数据场景
         const scenarios: ThirdPartyApiResponse[] = [
-            // 正常数据
             {
                 success: true,
                 data: {
@@ -83,7 +149,6 @@ export class AnalysisProcessor implements MessageProcessor {
                     score: 0.85,
                 },
             },
-            // ⚠️ 脏数据：age 是字符串
             {
                 success: true,
                 data: {
@@ -91,11 +156,10 @@ export class AnalysisProcessor implements MessageProcessor {
                     gender: 'male',
                     country: 'UK',
                     city: null,
-                    tags: 'lifestyle,food', // ⚠️ 应该是数组，但返回了字符串
-                    score: '0.72', // ⚠️ 应该是数字，但返回了字符串
+                    tags: 'lifestyle,food',
+                    score: '0.72',
                 },
             },
-            // ⚠️ 脏数据：缺少关键字段
             {
                 success: true,
                 data: {
@@ -109,35 +173,57 @@ export class AnalysisProcessor implements MessageProcessor {
             },
         ];
 
-        // 随机返回一种场景
         return scenarios[Math.floor(Math.random() * scenarios.length)];
     }
 
-    /**
-     * Transforms API response to Demographics.
-     *
-     * ⚠️ BUG: 没有类型校验！如果字段格式不对，会崩溃或产生错误数据
-     */
-    private transformApiResponse(response: ThirdPartyApiResponse): Demographics {
-        const data = response.data!;
-
-        // ⚠️ BUG: 直接使用，没有校验类型
-        // 如果 data.age 是 "25+" 字符串，这里会有问题
-        // 如果 data.tags 是逗号分隔的字符串而不是数组，这里会有问题
+    private mapValidatedDataToDemographics(data: ValidatedThirdPartyData): Demographics {
         return {
-            ageRange: this.calculateAgeRange(data.age as number), // ⚠️ 危险的类型断言！
-            gender: data.gender as string,
-            location: data.country as string,
-            interests: data.tags as string[], // ⚠️ 可能是字符串，不是数组！
-            confidence: data.score as number,
+            ageRange: this.calculateAgeRange(data.age),
+            gender: data.gender ?? undefined,
+            location: data.country ?? undefined,
+            interests: this.normalizeInterests(data.tags),
+            confidence: this.normalizeScore(data.score),
         };
     }
 
-    /**
-     * Calculates age range from a numeric age.
-     * ⚠️ BUG: 如果传入的不是数字（比如 "25+"），会返回 undefined
-     */
-    private calculateAgeRange(age: number): string {
+    private normalizeInterests(tags: unknown): string[] | undefined {
+        if (Array.isArray(tags)) {
+            return tags.filter((t): t is string => typeof t === 'string');
+        }
+        if (typeof tags === 'string') {
+            return tags.split(',').map((s) => s.trim()).filter(Boolean);
+        }
+        return undefined;
+    }
+
+    private normalizeScore(score: unknown): number | undefined {
+        if (typeof score === 'number' && !Number.isNaN(score)) {
+            return score;
+        }
+        if (typeof score === 'string') {
+            const n = parseFloat(score);
+            return Number.isNaN(n) ? undefined : n;
+        }
+        return undefined;
+    }
+
+    private calculateAgeRange(age: unknown): string | undefined {
+        if (typeof age === 'number' && !Number.isNaN(age)) {
+            return this.ageRangeFromNumber(age);
+        }
+        if (typeof age === 'string') {
+            const match = age.match(/^(\d+)/);
+            if (match) {
+                const n = parseInt(match[1], 10);
+                if (!Number.isNaN(n)) {
+                    return this.ageRangeFromNumber(n);
+                }
+            }
+        }
+        return undefined;
+    }
+
+    private ageRangeFromNumber(age: number): string {
         if (age < 18) return 'under-18';
         if (age < 25) return '18-24';
         if (age < 35) return '25-34';
@@ -146,22 +232,19 @@ export class AnalysisProcessor implements MessageProcessor {
         return '55+';
     }
 
-    private async updateJobStatus(jobId: string, status: string): Promise<void> {
+    private async completeJobWithResults(
+        jobId: string,
+        demographics: Demographics,
+        expectedVersion: number,
+        traceId: string,
+    ): Promise<void> {
         const collection = this.connection?.collection('analysis_jobs');
-        if (!collection) return;
+        if (!collection) {
+            return;
+        }
 
-        await collection.updateOne(
-            { jobId },
-            { $set: { status, updatedAt: new Date().toISOString() } },
-        );
-    }
-
-    private async updateJobWithResults(jobId: string, demographics: Demographics): Promise<void> {
-        const collection = this.connection?.collection('analysis_jobs');
-        if (!collection) return;
-
-        await collection.updateOne(
-            { jobId },
+        const result = await collection.updateOne(
+            { jobId, status: 'PROCESSING', version: expectedVersion },
             {
                 $set: {
                     status: 'COMPLETED',
@@ -169,7 +252,41 @@ export class AnalysisProcessor implements MessageProcessor {
                     updatedAt: new Date().toISOString(),
                     completedAt: new Date().toISOString(),
                 },
+                $inc: { version: 1 },
             },
         );
+
+        if (result.modifiedCount !== 1) {
+            logStructured({
+                event: 'OptimisticLockFailed',
+                traceId,
+                jobId,
+                stage: 'COMPLETED',
+            });
+        }
+    }
+
+    private async failJob(jobId: string, expectedVersion: number, traceId: string): Promise<void> {
+        const collection = this.connection?.collection('analysis_jobs');
+        if (!collection) {
+            return;
+        }
+
+        const result = await collection.updateOne(
+            { jobId, status: 'PROCESSING', version: expectedVersion },
+            {
+                $set: { status: 'FAILED', updatedAt: new Date().toISOString() },
+                $inc: { version: 1 },
+            },
+        );
+
+        if (result.modifiedCount !== 1) {
+            logStructured({
+                event: 'OptimisticLockFailed',
+                traceId,
+                jobId,
+                stage: 'FAILED',
+            });
+        }
     }
 }

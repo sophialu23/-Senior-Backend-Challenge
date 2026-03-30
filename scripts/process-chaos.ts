@@ -1,33 +1,108 @@
 /**
- * Process Chaos Data Script
- *
- * 🎯 任务：处理 debug-payloads/chaos-data-samples.json 中的脏数据。
- *
- * 当前期望的输出：
- *   ✅ Processed: X records
- *   ⚠️ Skipped (validation failed): Y records
- *   📁 Failed records saved to: failed-records/batch-xxx.json
- *
- * TODO: 候选人需要实现以下功能：
- * 1. 读取 chaos-data-samples.json
- * 2. 使用 Zod 或 class-validator 校验每条记录
- * 3. 有效记录正常处理
- * 4. 无效记录记录到 failed-records/ 目录，包含失败原因
- * 5. 输出统计信息
+ * Process Chaos Data — 读取 debug-payloads/chaos-data-samples.json，逐条 Zod 校验，
+ * 合法记录计入 processed，非法记录写入 failed-records/ 并输出统计。
  */
 
-console.log('🚧 This script is not implemented yet!');
-console.log('📝 Your task: Implement chaos data processing with validation.');
-console.log('');
-console.log('Requirements:');
-console.log('  1. Use Zod or class-validator for runtime validation');
-console.log('  2. Valid records should be processed normally');
-console.log('  3. Invalid records should be saved to failed-records/');
-console.log('  4. Each failed record should include the reason for failure');
-console.log('');
-console.log('Expected output format:');
-console.log('  ✅ Processed: 7 records');
-console.log('  ⚠️ Skipped (validation failed): 5 records');
-console.log('  📁 Failed records saved to: failed-records/batch-1234567890.json');
+import * as fs from 'fs';
+import * as path from 'path';
+import { chaosRecordSchema } from '@senior-challenge/shared-types';
 
-process.exit(1);
+const CHAOS_FILE = path.join(__dirname, '../debug-payloads/chaos-data-samples.json');
+
+function logStructured(payload: Record<string, unknown>): void {
+    console.log(JSON.stringify(payload));
+}
+
+function processRecord(
+    raw: unknown,
+    batchTraceId: string,
+    index: number,
+): { ok: true } | { ok: false; reason: string; payload: unknown } {
+    const parsed = chaosRecordSchema.safeParse(raw);
+    if (!parsed.success) {
+        const first = parsed.error.issues[0];
+        const field = first?.path?.length ? String(first.path[0]) : 'unknown';
+        logStructured({
+            event: 'ValidationFailed',
+            traceId: batchTraceId,
+            field,
+            rawValue: raw,
+            message: first?.message ?? 'validation failed',
+            recordIndex: index,
+        });
+        return {
+            ok: false,
+            reason: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '),
+            payload: raw,
+        };
+    }
+
+    logStructured({
+        event: 'RecordProcessed',
+        traceId: batchTraceId,
+        recordId: parsed.data.id,
+        recordIndex: index,
+    });
+    return { ok: true };
+}
+
+async function main(): Promise<void> {
+    const batchTraceId = `chaos-batch-${Date.now()}`;
+
+    if (!fs.existsSync(CHAOS_FILE)) {
+        console.error(`Missing file: ${CHAOS_FILE}`);
+        process.exit(1);
+    }
+
+    const raw = JSON.parse(fs.readFileSync(CHAOS_FILE, 'utf-8')) as unknown;
+    if (!Array.isArray(raw)) {
+        console.error('chaos-data-samples.json must be a JSON array');
+        process.exit(1);
+    }
+
+    let processed = 0;
+    const failures: Array<{ reason: string; payload: unknown }> = [];
+
+    raw.forEach((item, index) => {
+        const result = processRecord(item, batchTraceId, index);
+        if (result.ok) {
+            processed += 1;
+        } else {
+            failures.push({ reason: result.reason, payload: result.payload });
+        }
+    });
+
+    const failedDir = path.join(__dirname, '../failed-records');
+    fs.mkdirSync(failedDir, { recursive: true });
+
+    let failedPath = '';
+    if (failures.length > 0) {
+        const filename = `batch-${Date.now()}.json`;
+        failedPath = path.join(failedDir, filename);
+        fs.writeFileSync(
+            failedPath,
+            JSON.stringify(
+                {
+                    traceId: batchTraceId,
+                    failedAt: new Date().toISOString(),
+                    count: failures.length,
+                    records: failures,
+                },
+                null,
+                2,
+            ),
+            'utf-8',
+        );
+    }
+
+    console.log(`✅ Processed: ${processed} records`);
+    console.log(`⚠️ Skipped (validation failed): ${failures.length} records`);
+    if (failedPath) {
+        console.log(`📁 Failed records saved to: failed-records/${path.basename(failedPath)}`);
+    }
+}
+
+main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+});
